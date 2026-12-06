@@ -1195,3 +1195,191 @@ replace(SETTINGS_FRAG, [
             }'''),
 ])
 print("Phase 6 done.")
+
+# === Phase 8 (v8, user feedback 2026-12-06: Misri kabhi sunti hai, kabhi nahin,
+# kabhi zyada sun leti hai, kabhi bilkul nahin sunti) ===
+# Root causes found in the built (Phase 1-6 patched) JarvisConversationService:
+# 1. Vosk onError/onTimeout restarted wake listening ONLY when the SpeechService
+#    reference was already null - during listening it is non-null, so one mic
+#    error killed wake-word listening forever until the next standby entry.
+# 2. No BOOT_COMPLETED receiver - after a phone restart the service never
+#    started until the user opened the app himself.
+# 3. No watchdog while in standby - if Vosk died silently, nothing re-armed it.
+# 4. Wake confidence thresholds (misri 0.70 / standalone 0.75) reject borderline
+#    "misri" utterances, so the same word sometimes wakes and sometimes not.
+# 5. Background wake window was not a hard cap - any voice reset the inactivity
+#    timer, so a background session kept hearing other people's talk.
+SERVICE = APP / "background/JarvisConversationService.kt"
+replace(SERVICE, [
+    # 8.1 Standby watchdog field (v8: Vosk standby me zinda hai ya nahi)
+    ('''    private var voskSpeechService: SpeechService? = null''',
+     '''    private var voskSpeechService: SpeechService? = null
+    private var standbyWatchdogJob: Job? = null // v8: standby me Vosk zinda hai ya nahi, check karta rahega'''),
+    # 8.2 Background wake window is a hard cap (v8: zyada sunna band)
+    ('''            while (isActive && _isSessionOn.value) {
+                delay(15_000)
+                if (System.currentTimeMillis() - lastUserSpeechDetectedTime >= INACTIVITY_TIMEOUT_MS) {
+                    enterStandby(announce = false)
+                }
+            }''',
+     '''            while (isActive && _isSessionOn.value) {
+                delay(15_000)
+                val nowMs = System.currentTimeMillis()
+                // v8: background wake window hard cap hai - window khatam hote hi
+                // session band hoga. Pehle koi bhi awaz inactivity timer ko reset
+                // kar deti thi, isliye background me dusron ki baat sunti rehti thi.
+                if (wakeActivatedSession && !JarvisApp.isAppForeground.value &&
+                    backgroundWakeExpiresAt > 0L && nowMs >= backgroundWakeExpiresAt) {
+                    enterStandby(announce = false)
+                } else if (nowMs - lastUserSpeechDetectedTime >= INACTIVITY_TIMEOUT_MS) {
+                    enterStandby(announce = false)
+                }
+            }'''),
+    # 8.3 Standby watchdog: har 20 s check, Vosk mara ho to dobara sunna shuru kare
+    ('''        serviceScope.launch(Dispatchers.Main) {
+            delay(500)
+            if (_isStandby.value && voskSpeechService == null) {
+                startWakeListening()
+            }
+        }
+    }''',
+     '''        serviceScope.launch(Dispatchers.Main) {
+            delay(500)
+            if (_isStandby.value && voskSpeechService == null) {
+                startWakeListening()
+            }
+        }
+        // v8 standby watchdog: agar Vosk kisi wajah se mar gaya to har 20 s
+        // me check karke dobara sunna shuru karega.
+        standbyWatchdogJob?.cancel()
+        standbyWatchdogJob = serviceScope.launch {
+            while (isActive && _isStandby.value) {
+                delay(20_000)
+                if (_isStandby.value && voskSpeechService == null) {
+                    startWakeListening()
+                }
+            }
+        }
+    }'''),
+    # 8.4 exitStandbyListening: watchdog band karo
+    ('''    private fun exitStandbyListening() {
+        _isStandby.value = false''',
+     '''    private fun exitStandbyListening() {
+        _isStandby.value = false
+        standbyWatchdogJob?.cancel()
+        standbyWatchdogJob = null'''),
+    # 8.5 Vosk onError: mare hue service ko band karke dobara shuru karo
+    ('''        override fun onError(exception: Exception?) {
+            Log.e("JarvisService", "Vosk error: ${exception?.message}")
+            if (_isStandby.value) {
+                serviceScope.launch(Dispatchers.Main) {
+                    delay(1500)
+                    if (_isStandby.value && voskSpeechService == null) {
+                        startWakeListening()
+                    }
+                }
+            }
+        }''',
+     '''        override fun onError(exception: Exception?) {
+            Log.e("JarvisService", "Vosk error: ${exception?.message}")
+            if (_isStandby.value) {
+                // v8: mare hue SpeechService ka reference non-null rehta hai,
+                // isliye purana restart check (service == null) kabhi fire nahi
+                // hota tha aur Misri sunna band kar deti thi. Pehle band karo,
+                // phir dobara shuru karo.
+                try { voskSpeechService?.stop() } catch (_: Exception) {}
+                voskSpeechService = null
+                serviceScope.launch(Dispatchers.Main) {
+                    delay(1500)
+                    if (_isStandby.value && voskSpeechService == null) {
+                        startWakeListening()
+                    }
+                }
+            }
+        }'''),
+    # 8.6 Vosk onTimeout: timeout par bhi service ko band karke dobara shuru karo
+    ('''        override fun onTimeout() {
+            if (_isStandby.value && voskSpeechService == null) {
+                startWakeListening()
+            }
+        }''',
+     '''        override fun onTimeout() {
+            // v8: timeout par bhi service ko band karke dobara shuru karo,
+            // warna dead service ke saath Misri sunna band kar deti hai.
+            if (_isStandby.value) {
+                try { voskSpeechService?.stop() } catch (_: Exception) {}
+                voskSpeechService = null
+                startWakeListening()
+            }
+        }'''),
+    # 8.7 Wake thresholds thode halke (v8: "misri" kabhi sunti kabhi nahin)
+    # Exact phrase abhi bhi chahiye, isliye galat wake ka risk low hai.
+    ('''            if (misriConf < 0.70) {
+                Log.w("JarvisService", "WAKE REJECTED: 'misri' word confidence too low ($misriConf < 0.70). Ignored.")''',
+     '''            if (misriConf < 0.60) {
+                Log.w("JarvisService", "WAKE REJECTED: 'misri' word confidence too low ($misriConf < 0.60). Ignored.")'''),
+    ('''                if (avgConf < 0.75) {''',
+     '''                if (avgConf < 0.70) {'''),
+    ('''                if (avgConf < 0.65) {''',
+     '''                if (avgConf < 0.60) {'''),
+])
+
+# 8.8 BootReceiver (v8: phone restart ke baad Misri dobara sunna shuru kare)
+# Pehle reboot ke baad service tab tak start nahi hoti thi jab tak user app
+# khud na khole - isliye "kabhi-kabhi bilkul nahin sunti".
+BOOT_RECEIVER = APP / "background/BootReceiver.kt"
+if not BOOT_RECEIVER.exists():
+    BOOT_RECEIVER.write_text('''package com.jarvis.assistant.background
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.content.ContextCompat
+
+/**
+ * v8: phone restart ke baad Misri standby listening dobara shuru kare.
+ */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        try {
+            val serviceIntent = Intent(context, JarvisConversationService::class.java)
+                .setAction(JarvisConversationService.ACTION_ENTER_STANDBY)
+            ContextCompat.startForegroundService(context, serviceIntent)
+            Log.i("MisriBoot", "Boot completed - Misri standby listening started")
+        } catch (e: Exception) {
+            Log.e("MisriBoot", "Failed to start Misri after boot: ${e.message}")
+        }
+    }
+}
+''', encoding="utf-8")
+    print(f"created {BOOT_RECEIVER.relative_to(base)}")
+
+# 8.9 AndroidManifest: boot permission + BootReceiver
+MANIFEST = P7 / "app/src/main/AndroidManifest.xml"
+replace(MANIFEST, [
+    ('''    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />''',
+     '''    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />'''),
+    ('''        <service
+            android:name=".background.JarvisConversationService"''',
+     '''        <!-- v8: phone restart ke baad Misri standby listening dobara shuru kare -->
+        <receiver
+            android:name=".background.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name=".background.JarvisConversationService"'''),
+])
+
+# 8.10 Version bump: 145 / 1.8.9 -> 146 / 1.8.10
+GRADLE = P7 / "app/build.gradle.kts"
+replace(GRADLE, [
+    ('''        versionCode = 145''', '''        versionCode = 146'''),
+    ('''        versionName = "1.8.9"''', '''        versionName = "1.8.10"'''),
+])
+print("Phase 8 done.")
